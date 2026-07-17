@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-inkwell   = { version = "0.9", features = ["llvm22-1"] }
-itertools = "0.14"
+anyhow    = "1.0.103"
+itertools = "0.15"
 lexopt    = "0.3"
+llvm-sys  = { version = "221.0.0", features = [] }
 thiserror = "2"
 
 [features]
@@ -17,112 +18,94 @@ default = []
 # full = ["codegen", "jit", "debuginfo"]
 
 [lints.clippy]
-all      = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+all         = { level = "warn", priority = -1 }
+pedantic    = { level = "warn", priority = -1 }
+restriction = { level = "warn", priority = -1 }
 
-# --- Allowed ---
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
+# --- Allowed (too noisy / not applicable) ---
+arbitrary_source_item_ordering = "allow"
+default_numeric_fallback       = "allow"
+exhaustive_structs             = "allow"
+expect_used                    = "allow"
+implicit_return                = "allow"  # redundant
+inline_modules                 = "allow"
+let_underscore_untyped         = "allow"
+min_ident_chars                = "allow"
+missing_docs_in_private_items  = "allow"  # uncomment if it gets annoying
+missing_errors_doc             = "allow"
+missing_panics_doc             = "allow"
+missing_trait_methods          = "allow"
+module_name_repetitions        = "allow"
+print_stderr                   = "allow"
+print_stdout                   = "allow"
+pub_with_shorthand             = "allow"  # redundant
+question_mark_used             = "allow"
+shadow_reuse                   = "allow"
+shadow_unrelated               = "allow"
+single_call_fn                 = "allow"
+single_char_lifetime_names     = "allow"
+unseparated_literal_suffix     = "allow"
 
-# --- Restriction lints (cherry-picked, not in all/pedantic) ---
-absolute_paths                       = "warn"
-alloc_instead_of_core                = "warn"
-allow_attributes                     = "warn"
-as_conversions                       = "warn"
-as_ptr_underscore                    = "warn"
-cfg_not_test                         = "warn"
-clone_on_ref_ptr                     = "warn"
-create_dir                           = "warn"
-dbg_macro                            = "warn"
-decimal_literal_representation       = "warn"
-default_union_representation         = "deny"
-deref_by_slicing                     = "warn"
-else_if_without_else                 = "warn"
-empty_drop                           = "deny"
-empty_enum_variants_with_brackets    = "warn"
-empty_structs_with_brackets          = "warn"
-field_scoped_visibility_modifiers    = "warn"
-filetype_is_file                     = "warn"
-float_cmp_const                      = "warn"
-fn_to_numeric_cast_any               = "warn"
-host_endian_bytes                    = "warn"
-if_then_some_else_none               = "warn"
-indexing_slicing                     = "warn"
-infinite_loop                        = "warn"
-integer_division                     = "warn"
-integer_division_remainder_used      = "warn"
-large_include_file                   = "warn"
-let_underscore_untyped               = "warn"
-little_endian_bytes                  = "warn"
-lossy_float_literal                  = "warn"
-map_err_ignore                       = "warn"
-map_with_unused_argument_over_ranges = "warn"
-mem_forget                           = "warn"
-missing_asserts_for_indexing         = "deny"
-mixed_read_write_in_expression       = "deny"
-# module_name_repetitions         = "deny"
-needless_raw_strings                 = "warn"
-non_zero_suggestions                 = "warn"
-panic                                = "warn"
-panic_in_result_fn                   = "deny"
-pathbuf_init_then_push               = "warn"
-pattern_type_mismatch                = "allow"
-precedence_bits                      = "warn"
-pub_without_shorthand                = "warn"
-rc_buffer                            = "warn"
-rc_mutex                             = "warn"
-redundant_test_prefix                = "warn"
-redundant_type_annotations           = "warn"
-renamed_function_params              = "warn"
-rest_pat_in_fully_bound_structs      = "warn"
-return_and_then                      = "warn"
-# std_instead_of_alloc                 = "deny"
-std_instead_of_core                  = "warn"
-str_to_string                        = "warn"
-string_add                           = "warn"
-string_lit_chars_any                 = "warn"
-tests-outside-test-module            = "warn"
-todo                                 = "warn"
-unneeded_field_pattern               = "warn"
-unseparated_literal_suffix           = "allow"
-unused_trait_names                   = "warn"
-unwrap_used                          = "warn"
-verbose_file_reads                   = "warn"
+# module_name_repetitions    = "allow"  # uncomment if it gets annoying
+# panic                      = "allow"  # uncomment if you use panic! intentionally
+# std_instead_of_alloc       = "allow"  # uncomment if you add alloc later
+# implicit_return            = "allow"  # restriction lint, very noisy in Rust style
+
+# --- Escalate the ones you care most about ---
+default_union_representation   = "deny"
+empty_drop                     = "deny"
+missing_asserts_for_indexing   = "deny"
+mixed_read_write_in_expression = "deny"
+panic_in_result_fn             = "deny"
 
 [lints.rust]
+# --- Lint groups ---
 future-incompatible                        = { level = "warn", priority = -1 }
-# --- Safety & correctness ---
 nonstandard-style                          = { level = "warn", priority = -1 }
 rust-2018-idioms                           = { level = "warn", priority = -1 }
 unknown-or-malformed-diagnostic-attributes = { level = "warn", priority = -1 }
 unused                                     = { level = "warn", priority = -1 }
 
-# --- Standalone (no clippy equivalent) ---
-ambiguous-negative-literals   = "warn"
-closure-returning-async-block = "warn"
-deref-into-dyn-supertrait     = "warn"
-ffi-unwind-calls              = "warn"  # remove if no FFI
+# --- Undefined / unsafe behaviour ---
+ffi-unwind-calls       = "deny"  # C function unwinds into Rust = instant UB
+keyword-idents-2024    = "deny"
+non-ascii-idents       = "deny"  # homoglyph attacks (Cyrillic 'а' vs ASCII 'a')
+unsafe-op-in-unsafe-fn = "deny"  # forces explicit unsafe {} blocks inside unsafe fn
+
+# --- API / interface correctness ---
+macro-use-extern-crate       = "deny"  # use explicit `use crate::macro` instead
+meta-variable-misuse         = "deny"  # malformed macro_rules! metavariables
+missing-copy-implementations = "warn"  # reminder to derive Copy where trivially safe
+# missing-docs               = "warn"  # uncomment when the project matures
+redundant-imports            = "deny"
+unnameable-types             = "warn"
+unreachable-pub              = "warn"
+
+# --- Type system / lifetime hygiene ---
+ambiguous-negative-literals   = "warn"  # -1i32.abs() is parsed as -(1i32.abs()), not (-1i32).abs()
+deref-into-dyn-supertrait     = "warn"  # &dyn Sub deref'd to &dyn Super. subtle dispatch change
 impl-trait-redundant-captures = "warn"
-let-underscore-drop           = "warn"
-macro-use-extern-crate        = "deny"
-meta-variable-misuse          = "deny"
-missing-copy-implementations  = "warn"
-# missing-docs                          = "deny"
-non-ascii-idents              = "deny"
-redundant-imports             = "deny"
 redundant-lifetimes           = "deny"
 single-use-lifetimes          = "deny"
 trivial-casts                 = "deny"
 trivial-numeric-casts         = "deny"
 unit-bindings                 = "deny"
-unnameable-types              = "warn"
-unreachable-pub               = "warn"
-unsafe-code                   = "warn"
-# unused-crate-dependencies     = "warn"
 unused-import-braces          = "deny"
 unused-lifetimes              = "warn"
 unused-qualifications         = "deny"
-# unused-results                                = "warn"
+unused-results                = "warn"
+
+# --- Drop / resource safety ---
+let-underscore-drop = "warn"
+
+# --- Style / future compatibility ---
+closure-returning-async-block = "warn"
+keyword-idents-2018           = "warn"
+
+# --- Uncomment when ready ---
+# missing-docs              = "warn"   # enable once public API stabilises
+# unsafe-code               = "warn"   # enable/disable per project
+# unused-crate-dependencies = "warn"   # enable per-crate, noisy with dev-dependencies
 
 [profile.bench]
 opt-level     = 3
