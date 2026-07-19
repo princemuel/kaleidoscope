@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow    = "1.0.103"
-itertools = "0.15"
+anyhow    = "1"
 lexopt    = "0.3"
+libc = "0.2"
 llvm-sys  = { version = "221.0.0", features = [] }
 thiserror = "2"
 

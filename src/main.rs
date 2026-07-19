@@ -1,14 +1,22 @@
-#![expect(unsafe_code)]
+#![expect(unsafe_code, reason = "unsafe code is needed")]
 use std::collections::HashMap;
 use std::io;
 use std::io::prelude::*;
 
-use inkwell::OptimizationLevel;
-use inkwell::context::Context;
-use inkwell::targets::{InitializationConfig, Target};
-use kcc::codegen::{ANON_FN, SymbolTable};
-use kcc::token::Kind;
-use kcc::{CodeGen, Error, Lexer, Parser};
+mod ast;
+mod codegen;
+mod error;
+mod lexer;
+mod llvm;
+mod parser;
+mod token;
+
+use codegen::{ANON_FN, CodeGen};
+use error::Error;
+use lexer::Lexer;
+use llvm::{Context, ModuleOps};
+use parser::Parser;
+use token::Kind;
 
 /// Binary-operator precedence table.
 const PRECEDENCE_OPS: [(char, u8); 6] =
@@ -45,26 +53,11 @@ fn main() -> Result<(), Error> {
     let stdin = io::stdin();
     prompt!(">>> ");
 
-    Target::initialize_native(&InitializationConfig::default()).map_err(Error::Unknown)?;
+    llvm::target::initialize_native()?;
 
     let context = Context::create();
-
-    let module = context.create_module("kcc");
-    // module.run_passes(passes, machine, options)
-
-    let engine = module.create_jit_execution_engine(OptimizationLevel::Aggressive)?;
-    let target_data = engine.get_target_data();
-    let data_layout = target_data.get_data_layout();
-
-    module.set_data_layout(&data_layout);
-
-    let mut codegen = CodeGen {
-        context: &context,
-        module,
-        builder: context.create_builder(),
-        engine,
-        symbols: SymbolTable::default(),
-    };
+    // Opt level 3 == aggressive, matching the tutorial's JIT configuration.
+    let mut codegen = CodeGen::new(&context, "kcc", 3)?;
 
     let prec = HashMap::from(PRECEDENCE_OPS);
 
@@ -117,7 +110,7 @@ fn main() -> Result<(), Error> {
     }
 
     // Print out all of the generated code.
-    codegen.module.print_to_stderr();
+    codegen.engine.module().print_to_stderr();
 
     Ok(())
 }

@@ -1,67 +1,71 @@
 use core::iter;
 use std::collections::HashMap;
 
-use inkwell::builder::Builder;
-use inkwell::context::Context;
-use inkwell::execution_engine::{ExecutionEngine, JitFunction};
-use inkwell::module::Module;
-use inkwell::passes::PassBuilderOptions;
-use inkwell::targets::{CodeModel, RelocMode, Target, TargetMachine};
-use inkwell::values::{FloatValue, FunctionValue};
-use inkwell::{FloatPredicate, OptimizationLevel};
-
 use crate::ast::{Expr, Function, Prototype};
 use crate::error::CodegenError;
+use crate::llvm::{
+    self,
+    Context,
+    ExecutionEngine,
+    FloatValue,
+    FunctionValue,
+    ModuleOps,
+    Positioned,
+    TargetMachine,
+};
 
 pub type SymbolTable<'ctx> = HashMap<String, FloatValue<'ctx>>;
 
 /// the synthetic prototype wrapping a top-level expression.
 pub const ANON_FN: &str = "__anon_expr";
 
-/// Type of a JIT-compiled `double()` function.
-///
-/// It is the signature every top-level expr (`__anon_expr`) compiles down
-/// to.
-type AnonFn = unsafe extern "C" fn() -> f64;
-
 pub struct CodeGen<'ctx> {
     pub context: &'ctx Context,
-    /// helper object that makes it easy to generate LLVM instructions
-    pub builder: Builder<'ctx>,
-    /// top-level structure the LLVM IR uses to contain code
-    pub module: Module<'ctx>,
-    /// the
+    /// The JIT execution engine — it owns the module (see
+    /// `llvm::Module::into_execution_engine`); module-level operations
+    /// (`add_function`, `get_function`, ...) go through `self.engine.module()`.
     pub engine: ExecutionEngine<'ctx>,
     /// the symbol table for the code aka `NamedValues`
     pub symbols: SymbolTable<'ctx>,
 }
 
 impl<'ctx> CodeGen<'ctx> {
-    /// Optimizes the module, JIT-executes the given function (assumed to be
-    /// a zero-argument `double()` — i.e. `__anon_expr`), returns its result,
-    /// then removes the function from the module.
+    /// Builds a fresh `CodeGen`: a context-scoped module, JIT'd at
+    /// `opt_level` (0-3), with its data layout set from the JIT's target
+    /// data (matching the tutorial's setup).
     ///
-    /// # Safety-relevant note
-    /// `get_function` is `unsafe` because inkwell can't verify the requested
-    /// type signature matches the JIT'd function — a mismatch is UB. We rely
-    /// on `proto()` always emitting `double()` for zero-arg anonymous exprs.
+    /// Callers must have already called `llvm::target::initialize_native()`
+    /// exactly once for the process.
+    pub fn new(
+        context: &'ctx Context,
+        module_name: &str,
+        opt_level: u32,
+    ) -> Result<Self, CodegenError> {
+        let module = context.create_module(module_name);
+        let engine = module.into_execution_engine(opt_level)?;
+        let layout = engine.target_data_layout();
+        engine.module().set_data_layout(&layout);
+        Ok(Self { context, engine, symbols: SymbolTable::default() })
+    }
+
+    /// Optimizes the module, JIT-executes the given function (assumed to
+    /// be a zero-argument `double()` — i.e. `__anon_expr`), returns its
+    /// result, then removes the function from the module.
     pub fn run_anon(&self, fn_val: FunctionValue<'ctx>) -> Result<f64, CodegenError> {
         self.optimize()?;
 
-        let name = fn_val.get_name().to_str().map_err(|e| CodegenError::Unknown(e.to_string()))?;
+        let name = fn_val.get_name();
 
-        #[expect(unsafe_code)]
-        let result = unsafe {
-            let jit_fn: JitFunction<'_, AnonFn> =
-                self.engine.get_function(name).map_err(|e| CodegenError::Unknown(e.to_string()))?;
+        // SAFETY: `proto()` always emits exactly `double()` for zero-arg
+        // anonymous top-level expressions, matching `call_anon_f64`'s
+        // documented precondition.
+        let result = unsafe { self.engine.call_anon_f64(&name) }?;
 
-            jit_fn.call()
-        };
-
-        #[expect(unsafe_code)]
+        // SAFETY: `fn_val` has no derived `BasicBlock`/`FloatValue` still
+        // in use once we're done evaluating it.
         unsafe {
             fn_val.delete();
-        };
+        }
 
         Ok(result)
     }
@@ -70,39 +74,22 @@ impl<'ctx> CodeGen<'ctx> {
     ///
     /// This is the modern `PassBuilder` equivalent of the tutorial's
     /// per-function `FunctionPassManager` (`InstCombine`, Reassociate,
-    /// GVN, `SimplifyCFG`); inkwell 0.9 / LLVM 22 only expose pass
-    /// pipelines at module granularity now.
+    /// GVN, `SimplifyCFG`); the new-PM C API only exposes pass pipelines
+    /// at module granularity.
     pub fn optimize(&self) -> Result<(), CodegenError> {
-        let cpu = "generic";
-        let features = "";
-        let triple = TargetMachine::get_default_triple();
-        let target = Target::from_triple(&triple)?;
         let passes = "instcombine,reassociate,gvn,simplifycfg";
-
-        let machine = target
-            .create_target_machine(
-                &triple,
-                cpu,
-                features,
-                OptimizationLevel::Aggressive,
-                RelocMode::Default,
-                CodeModel::Default,
-            )
-            .ok_or_else(|| CodegenError::Unknown("failed to create target machine".to_owned()))?;
-
-        self.module.run_passes(passes, &machine, PassBuilderOptions::create())?;
-
+        let machine = TargetMachine::host()?;
+        self.engine.module().run_passes(passes, &machine)?;
         Ok(())
     }
 
     pub fn func(&mut self, func: &Function) -> Result<FunctionValue<'ctx>, CodegenError> {
         let proto = &func.proto;
 
-        let fn_val = match self.module.get_function(&proto.name) {
+        let fn_val = match self.engine.module().get_function(&proto.name) {
             Some(existing) => {
                 let actual = proto.args.len();
-                #[expect(clippy::as_conversions)]
-                let expected = existing.count_params() as usize;
+                let expected = existing.count_params();
 
                 // Validate arity matches
                 if expected != actual {
@@ -122,19 +109,19 @@ impl<'ctx> CodeGen<'ctx> {
         let Some(body) = &func.body else { return Ok(fn_val) };
 
         let entry = self.context.append_basic_block(fn_val, "entry");
-        self.builder.position_at_end(entry);
+        let builder = self.context.create_builder().position_at_end(entry);
 
         // Record the function arguments in the SymbolsTable map.
         self.symbols.clear();
-        for (param, name) in fn_val.get_param_iter().zip(proto.args.iter()) {
-            param.into_float_value().set_name(name);
-            self.symbols.insert(name.clone(), param.into_float_value());
+        for (param, name) in fn_val.param_iter().zip(proto.args.iter()) {
+            param.set_name(name);
+            self.symbols.insert(name.clone(), param);
         }
 
         // Clean up and propagate on either codegen failure or verification failure.
         let result = (|| -> Result<_, CodegenError> {
-            let ret = self.expr(body)?;
-            self.builder.build_return(Some(&ret))?;
+            let ret = self.expr(&builder, body)?;
+            builder.build_return(ret);
 
             if !fn_val.verify(true) {
                 return Err(CodegenError::VerificationFailed(proto.name.clone()));
@@ -144,10 +131,14 @@ impl<'ctx> CodeGen<'ctx> {
         })();
 
         if result.is_err() {
+            // SAFETY: on this error path nothing else still references
+            // `fn_val`'s basic block/instructions — the closure above
+            // returned before anyone else could observe them, and this is
+            // the only place we delete it.
             #[expect(unsafe_code)]
             unsafe {
                 fn_val.delete();
-            };
+            }
         }
 
         self.symbols.clear();
@@ -157,16 +148,18 @@ impl<'ctx> CodeGen<'ctx> {
     /// Compiles the specified `Prototype` into an extern LLVM `FunctionValue`.
     pub fn proto(&self, proto: &Prototype) -> Result<FunctionValue<'ctx>, CodegenError> {
         // Make the function type:  double(double,double) etc.
-        let r#type = self.context.f64_type();
-        let types: Vec<_> = iter::repeat_n(r#type, proto.args.len()).map(Into::into).collect();
+        let f64_ty = self.context.f64_type();
+        let param_types: Vec<_> = iter::repeat_n(f64_ty, proto.args.len()).collect();
+        let fn_type = f64_ty.fn_type(&param_types, false);
 
-        let fn_type = self.context.f64_type().fn_type(&types, false);
-        let fn_val = self.module.add_function(proto.name.as_str(), fn_type, None);
-
-        Ok(fn_val)
+        Ok(self.engine.module().add_function(&proto.name, fn_type))
     }
 
-    pub fn expr(&mut self, expr: &Expr) -> Result<FloatValue<'ctx>, CodegenError> {
+    pub fn expr(
+        &mut self,
+        builder: &llvm::Builder<'ctx, Positioned>,
+        expr: &Expr,
+    ) -> Result<FloatValue<'ctx>, CodegenError> {
         match expr {
             Expr::Number(n) => Ok(self.context.f64_type().const_float(*n)),
 
@@ -178,43 +171,40 @@ impl<'ctx> CodeGen<'ctx> {
 
             Expr::Binary { op, lhs, rhs } => {
                 let op = *op;
-                let lhs = self.expr(lhs)?;
-                let rhs = self.expr(rhs)?;
+                let lhs = self.expr(builder, lhs)?;
+                let rhs = self.expr(builder, rhs)?;
 
                 match op {
-                    '+' => Ok(self.builder.build_float_add(lhs, rhs, "addtmp")?),
-                    '-' => Ok(self.builder.build_float_sub(lhs, rhs, "subtmp")?),
-                    '*' => Ok(self.builder.build_float_mul(lhs, rhs, "multmp")?),
-                    '/' => Ok(self.builder.build_float_div(lhs, rhs, "divtmp")?),
+                    '+' => Ok(builder.build_float_add(lhs, rhs, "addtmp")),
+                    '-' => Ok(builder.build_float_sub(lhs, rhs, "subtmp")),
+                    '*' => Ok(builder.build_float_mul(lhs, rhs, "multmp")),
+                    '/' => Ok(builder.build_float_div(lhs, rhs, "divtmp")),
                     '<' | '>' => {
-                        let (lhs, rhs) = if op == '<' { (lhs, rhs) } else { (rhs, lhs) };
-
-                        let cmp = self.builder.build_float_compare(
-                            FloatPredicate::ULT,
-                            lhs,
-                            rhs,
-                            "cmptmp",
-                        )?;
-
-                        Ok(self.builder.build_unsigned_int_to_float(
+                        let (a, b) = if op == '<' { (lhs, rhs) } else { (rhs, lhs) };
+                        let cmp = builder.build_float_lt(a, b, "cmptmp");
+                        Ok(builder.build_unsigned_int_to_float(
                             cmp,
                             self.context.f64_type(),
                             "booltmp",
-                        )?)
+                        ))
                     }
                     _ => Err(CodegenError::InvalidBinaryOp(op)),
                 }
             }
 
             Expr::Call { name, args } => {
+                // Extract `callee` from a short-lived `ModuleRef` borrow;
+                // `FunctionValue` is `Copy` and tied only to `'ctx`, so it
+                // outlives that borrow and we're free to recurse into
+                // `self.expr` (which needs `&mut self`) below.
                 let callee = self
-                    .module
+                    .engine
+                    .module()
                     .get_function(name)
                     .ok_or_else(|| CodegenError::UnknownFunction(name.to_owned()))?;
 
                 let actual = args.len();
-                #[expect(clippy::as_conversions)]
-                let expected = callee.count_params() as usize;
+                let expected = callee.count_params();
 
                 if expected != actual {
                     return Err(CodegenError::ArgCountMismatch { expected, got: actual });
@@ -222,16 +212,10 @@ impl<'ctx> CodeGen<'ctx> {
 
                 let compiled_args = args
                     .iter()
-                    .map(|arg| self.expr(arg).map(Into::into))
+                    .map(|arg| self.expr(builder, arg))
                     .collect::<Result<Vec<_>, _>>()?;
 
-                let call = self.builder.build_call(callee, &compiled_args, "calltmp")?;
-
-                Ok(call
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| CodegenError::UnknownFunction(name.to_owned()))?
-                    .into_float_value())
+                Ok(builder.build_call(callee, &compiled_args, "calltmp"))
             }
         }
     }
@@ -240,33 +224,26 @@ impl<'ctx> CodeGen<'ctx> {
 #[cfg(test)]
 mod tests {
     use core::assert_matches;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    /// Native-target init is process-global and must only happen once per
+    /// process, however many tests run.
+    fn ensure_native_target_initialized() {
+        static INITIALIZED: AtomicBool = AtomicBool::new(false);
+        if INITIALIZED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        llvm::target::initialize_native().expect("native target init failed");
+    }
 
     /// Construct a fresh `Codegen` tied to the provided `Context`.
     /// Every test that needs a `Codegen` calls this so the context lifetime
     /// is owned by the test frame, not by the codegen struct.
     fn make_codegen(ctx: &Context) -> CodeGen<'_> {
-        let module = ctx.create_module("test_module");
-        let builder = ctx.create_builder();
-        let engine = module.create_execution_engine().unwrap();
-        let target_data = engine.get_target_data();
-        let data_layout = target_data.get_data_layout();
-        module.set_data_layout(&data_layout);
-
-        CodeGen { context: ctx, builder, module, engine, symbols: SymbolTable::default() }
-    }
-
-    #[expect(dead_code)]
-    fn make_jit_codegen(ctx: &Context) -> CodeGen<'_> {
-        let module = ctx.create_module("test_module");
-        let builder = ctx.create_builder();
-        let engine = module.create_jit_execution_engine(OptimizationLevel::None).unwrap();
-        let target_data = engine.get_target_data();
-        let data_layout = target_data.get_data_layout();
-        module.set_data_layout(&data_layout);
-
-        CodeGen { context: ctx, builder, module, engine, symbols: SymbolTable::default() }
+        ensure_native_target_initialized();
+        CodeGen::new(ctx, "test_module", 0).expect("CodeGen::new failed")
     }
 
     /// Build a `Prototype` with the given name and argument names.
@@ -298,6 +275,18 @@ mod tests {
     /// `Expr::Call` shorthand.
     fn call(name: &str, args: Vec<Expr>) -> Expr { Expr::Call { name: name.to_owned(), args } }
 
+    /// Compile `e` inside a scratch zero-arg function's positioned builder
+    /// and return the resulting `FloatValue`. Most `expr()` unit tests
+    /// need exactly this scaffolding.
+    fn eval_scratch(cg: &mut CodeGen<'_>, e: &Expr) -> Result<FloatValue<'_>, CodegenError> {
+        let f64_ty = cg.context.f64_type();
+        let ft = f64_ty.fn_type(&[], false);
+        let f = cg.engine.module().add_function("_scratch", ft);
+        let bb = cg.context.append_basic_block(f, "entry");
+        let builder = cg.context.create_builder().position_at_end(bb);
+        cg.expr(&builder, e)
+    }
+
     #[test]
     fn expr_number_float() {
         use core::f64;
@@ -305,13 +294,7 @@ mod tests {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        // Need a builder position — put it inside a scratch function.
-        let ft = ctx.f64_type().fn_type(&[], false);
-        let f = cg.module.add_function("_scratch", ft, None);
-        let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
-
-        let val = cg.expr(&num(f64::consts::PI)).unwrap();
+        let val = eval_scratch(&mut cg, &num(f64::consts::PI)).unwrap();
         assert!(val.is_const());
         assert_eq!(val.get_constant(), Some((f64::consts::PI, false)));
     }
@@ -321,12 +304,7 @@ mod tests {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        let ft = ctx.f64_type().fn_type(&[], false);
-        let f = cg.module.add_function("_scratch", ft, None);
-        let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
-
-        let val = cg.expr(&Expr::Number(42.0)).unwrap();
+        let val = eval_scratch(&mut cg, &Expr::Number(42.0)).unwrap();
         assert!(val.is_const());
         assert_eq!(val.get_constant(), Some((42.0, false)));
     }
@@ -336,16 +314,10 @@ mod tests {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        let ft = ctx.f64_type().fn_type(&[], false);
-        let f = cg.module.add_function("_scratch", ft, None);
-        let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
-
-        // Manually inject a constant into the symbol table to simulate a param.
         let sentinel = ctx.f64_type().const_float(7.0);
         cg.symbols.insert("x".to_owned(), sentinel);
 
-        let val = cg.expr(&var("x")).unwrap();
+        let val = eval_scratch(&mut cg, &var("x")).unwrap();
         assert_eq!(val, sentinel);
     }
 
@@ -354,37 +326,30 @@ mod tests {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        let ft = ctx.f64_type().fn_type(&[], false);
-        let f = cg.module.add_function("_scratch", ft, None);
-        let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
-
-        let err = cg.expr(&var("undefined")).unwrap_err();
+        let err = eval_scratch(&mut cg, &var("undefined")).unwrap_err();
         assert_matches!(err, CodegenError::UnknownVariable(n) if n == "undefined");
     }
 
-    /// Helper: compile a binary expression of two constants inside a scratch
-    /// function and return the IR instruction name emitted.
+    /// Helper: compile a binary expression of two params inside a scratch
+    /// 2-arg function and return the IR instruction name emitted.
     fn binary_instruction_name(op: char) -> String {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        // Use a real function with params so operands are runtime values,
-        // preventing constant folding.
         let double = ctx.f64_type();
-        let ft = double.fn_type(&[double.into(), double.into()], false);
-        let f = cg.module.add_function("_scratch", ft, None);
+        let ft = double.fn_type(&[double, double], false);
+        let f = cg.engine.module().add_function("_scratch", ft);
         let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
+        let builder = ctx.create_builder().position_at_end(bb);
 
-        let a = f.get_nth_param(0).unwrap().into_float_value();
-        let b = f.get_nth_param(1).unwrap().into_float_value();
+        let a = f.get_nth_param(0).unwrap();
+        let b = f.get_nth_param(1).unwrap();
         cg.symbols.insert("a".to_owned(), a);
         cg.symbols.insert("b".to_owned(), b);
 
         let expr = binop(op, var("a"), var("b"));
-        let val = cg.expr(&expr).unwrap();
-        val.get_name().to_str().unwrap().to_owned()
+        let val = cg.expr(&builder, &expr).unwrap();
+        val.get_name()
     }
 
     #[test]
@@ -422,14 +387,7 @@ mod tests {
         // 1.0 < 2.0 → 1.0
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
-
-        let ft = ctx.f64_type().fn_type(&[], false);
-        let f = cg.module.add_function("_scratch", ft, None);
-        let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
-
-        let val = cg.expr(&binop('<', num(1.0), num(2.0))).unwrap();
-        // IRBuilder constant-folds this to 1.0
+        let val = eval_scratch(&mut cg, &binop('<', num(1.0), num(2.0))).unwrap();
         assert_eq!(val.get_constant(), Some((1.0, false)));
     }
 
@@ -438,13 +396,7 @@ mod tests {
         // 2.0 < 1.0 → 0.0
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
-
-        let ft = ctx.f64_type().fn_type(&[], false);
-        let f = cg.module.add_function("_scratch", ft, None);
-        let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
-
-        let val = cg.expr(&binop('<', num(2.0), num(1.0))).unwrap();
+        let val = eval_scratch(&mut cg, &binop('<', num(2.0), num(1.0))).unwrap();
         assert_eq!(val.get_constant(), Some((0.0, false)));
     }
 
@@ -453,13 +405,7 @@ mod tests {
         // `a > b` is `b < a`, so 2.0 > 1.0 → 1.0
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
-
-        let ft = ctx.f64_type().fn_type(&[], false);
-        let f = cg.module.add_function("_scratch", ft, None);
-        let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
-
-        let val = cg.expr(&binop('>', num(2.0), num(1.0))).unwrap();
+        let val = eval_scratch(&mut cg, &binop('>', num(2.0), num(1.0))).unwrap();
         assert_eq!(val.get_constant(), Some((1.0, false)));
     }
 
@@ -467,13 +413,7 @@ mod tests {
     fn expr_binary_unknown_op_returns_error() {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
-
-        let ft = ctx.f64_type().fn_type(&[], false);
-        let f = cg.module.add_function("_scratch", ft, None);
-        let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
-
-        let err = cg.expr(&binop('%', num(1.0), num(2.0))).unwrap_err();
+        let err = eval_scratch(&mut cg, &binop('%', num(1.0), num(2.0))).unwrap_err();
         assert_matches!(err, CodegenError::InvalidBinaryOp('%'));
     }
 
@@ -481,13 +421,7 @@ mod tests {
     fn expr_call_unknown_function_returns_error() {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
-
-        let ft = ctx.f64_type().fn_type(&[], false);
-        let f = cg.module.add_function("_scratch", ft, None);
-        let bb = ctx.append_basic_block(f, "entry");
-        cg.builder.position_at_end(bb);
-
-        let err = cg.expr(&call("ghost", vec![])).unwrap_err();
+        let err = eval_scratch(&mut cg, &call("ghost", vec![])).unwrap_err();
         assert_matches!(err, CodegenError::UnknownFunction(n) if n == "ghost");
     }
 
@@ -496,19 +430,11 @@ mod tests {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        // Declare a 2-arg function in the module.
         let double = ctx.f64_type();
-        let ft = double.fn_type(&[double.into(), double.into()], false);
-        cg.module.add_function("two_args", ft, None);
+        let ft = double.fn_type(&[double, double], false);
+        cg.engine.module().add_function("two_args", ft);
 
-        // Position the builder.
-        let scratch_ft = double.fn_type(&[], false);
-        let scratch = cg.module.add_function("_scratch", scratch_ft, None);
-        let bb = ctx.append_basic_block(scratch, "entry");
-        cg.builder.position_at_end(bb);
-
-        // Call with only one arg.
-        let err = cg.expr(&call("two_args", vec![num(1.0)])).unwrap_err();
+        let err = eval_scratch(&mut cg, &call("two_args", vec![num(1.0)])).unwrap_err();
         assert_matches!(err, CodegenError::ArgCountMismatch { expected: 2, got: 1 });
     }
 
@@ -517,18 +443,12 @@ mod tests {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        // Declare `sin(x)` as a 1-arg extern.
         let double = ctx.f64_type();
-        let ft = double.fn_type(&[double.into()], false);
-        cg.module.add_function("sin", ft, None);
+        let ft = double.fn_type(&[double], false);
+        cg.engine.module().add_function("sin", ft);
 
-        let scratch_ft = double.fn_type(&[], false);
-        let scratch = cg.module.add_function("_scratch", scratch_ft, None);
-        let bb = ctx.append_basic_block(scratch, "entry");
-        cg.builder.position_at_end(bb);
-
-        let val = cg.expr(&call("sin", vec![num(1.0)])).unwrap();
-        assert_eq!(val.get_name().to_str().unwrap(), "calltmp");
+        let val = eval_scratch(&mut cg, &call("sin", vec![num(1.0)])).unwrap();
+        assert_eq!(val.get_name(), "calltmp");
     }
 
     #[test]
@@ -537,7 +457,7 @@ mod tests {
         let cg = make_codegen(&ctx);
 
         cg.proto(&proto("my_fn", &["a", "b"])).unwrap();
-        assert!(cg.module.get_function("my_fn").is_some());
+        assert!(cg.engine.module().get_function("my_fn").is_some());
     }
 
     #[test]
@@ -570,14 +490,13 @@ mod tests {
 
     #[test]
     fn proto_params_have_no_names() {
-        // After our fix, proto() does not set param names — that is function()'s job.
+        // proto() does not set param names — that is func()'s job.
         let ctx = Context::create();
         let cg = make_codegen(&ctx);
 
         let fn_val = cg.proto(&proto("unnamed", &["a", "b"])).unwrap();
-        for param in fn_val.get_param_iter() {
-            // LLVM represents an unnamed param as an empty string.
-            assert_eq!(param.get_name().to_str().unwrap(), "");
+        for param in fn_val.param_iter() {
+            assert_eq!(param.get_name(), "");
         }
     }
 
@@ -603,8 +522,7 @@ mod tests {
         let body = binop('+', var("x"), var("y"));
         let fn_val = cg.func(&func("named", &["x", "y"], body)).unwrap();
 
-        let names: Vec<_> =
-            fn_val.get_param_iter().map(|p| p.get_name().to_str().unwrap().to_owned()).collect();
+        let names: Vec<_> = fn_val.param_iter().map(FloatValue::get_name).collect();
         assert_eq!(names, vec!["x", "y"]);
     }
 
@@ -613,7 +531,6 @@ mod tests {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        // First function with param `a`.
         cg.func(&func("first", &["a"], var("a"))).unwrap();
         assert!(
             !cg.symbols.contains_key("a"),
@@ -623,7 +540,6 @@ mod tests {
 
     #[test]
     fn function_extern_then_def_resolves_correctly() {
-        // This is the tutorial bug fix test.
         // extern foo(a);  →  def foo(b) b;  should succeed, not fail with
         // UnknownVariable.
         let ctx = Context::create();
@@ -651,11 +567,11 @@ mod tests {
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        // Declare extern with 1 arg.
         cg.func(&extern_func("foo", &["a"])).unwrap();
 
-        // Try to define with 2 args.
-        let err = cg.func(&func("foo", &["a", "b"], binop('+', var("a"), var("b")))).unwrap_err();
+        let err = cg
+            .func(&func("foo", &["a", "b"], binop('+', var("a"), var("b"))))
+            .unwrap_err();
         assert_matches!(err, CodegenError::ArgCountMismatch { expected: 1, got: 2 });
     }
 
@@ -674,18 +590,16 @@ mod tests {
 
     #[test]
     fn function_body_error_erases_from_module() {
-        // If codegen of the body fails, the partial function must be removed
-        // so the user can redefine it.
+        // If codegen of the body fails, the partial function must be
+        // removed so the user can redefine it.
         let ctx = Context::create();
         let mut cg = make_codegen(&ctx);
 
-        // Body references an undefined variable — will fail.
         let result = cg.func(&func("bad", &["x"], var("undefined")));
         assert!(result.is_err());
 
-        // The function must have been erased.
         assert!(
-            cg.module.get_function("bad").is_none(),
+            cg.engine.module().get_function("bad").is_none(),
             "failed function must be erased from the module"
         );
     }
@@ -713,8 +627,7 @@ mod tests {
         let fn_val = cg.func(&func("", &[], body)).unwrap();
         assert!(fn_val.verify(false));
 
-        // The IR text must contain "ret double 9.0".
-        let ir = fn_val.to_string();
+        let ir = fn_val.to_ir_string();
         assert!(
             ir.contains("9.0") || ir.contains("9.000000e+00"),
             "expected constant-folded 9.0 in IR: {ir}"
@@ -734,7 +647,7 @@ mod tests {
         let fn_val = cg.func(&func("", &[], body)).unwrap();
         assert!(fn_val.verify(false));
 
-        let ir = fn_val.to_string();
+        let ir = fn_val.to_ir_string();
         assert!(ir.contains("@cos"), "expected call to @cos in IR: {ir}");
     }
 
@@ -757,7 +670,7 @@ mod tests {
         let fn_val = cg.func(&func("foo", &["a", "b"], body)).unwrap();
         assert!(fn_val.verify(false));
 
-        let ir = fn_val.to_string();
+        let ir = fn_val.to_ir_string();
         assert!(ir.contains("fmul"), "expected fmul instructions in IR: {ir}");
         assert!(ir.contains("fadd"), "expected fadd instructions in IR: {ir}");
     }
@@ -775,7 +688,22 @@ mod tests {
         ))
         .unwrap();
 
-        assert!(cg.module.get_function("sin").is_some());
-        assert!(cg.module.get_function("double_sin").is_some());
+        assert!(cg.engine.module().get_function("sin").is_some());
+        assert!(cg.engine.module().get_function("double_sin").is_some());
+    }
+
+    #[test]
+    fn integration_run_anon_evaluates_and_removes_function() {
+        let ctx = Context::create();
+        let mut cg = make_codegen(&ctx);
+
+        let body = binop('+', num(2.0), num(3.0));
+        let fn_val = cg.func(&func(ANON_FN, &[], body)).unwrap();
+
+        let result = cg.run_anon(fn_val).unwrap();
+        assert!((result - 5.0).abs() < f64::EPSILON);
+
+        // `run_anon` deletes the anonymous function afterwards.
+        assert!(cg.engine.module().get_function(ANON_FN).is_none());
     }
 }
