@@ -78,3 +78,5 @@
 *.shot linguist-generated
 
 *.json  linguist-language=JSON-with-Comments
+
+reference/** linguist-vendored
