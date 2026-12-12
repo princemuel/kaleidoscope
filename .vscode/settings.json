@@ -2,8 +2,6 @@
   "editor.formatOnSave": true,
   "editor.formatOnSaveMode": "file",
   "editor.tabSize": 2,
-  "editor.wordWrap": "bounded",
-  "editor.wordWrapColumn": 120,
   "editor.inlineSuggest.enabled": true,
   "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
   "editor.codeActionsOnSave": {
@@ -58,6 +56,22 @@
   "workbench.editor.customLabels.patterns": {
     "**/mod.rs": "${dirname}.rs"
   },
+  "files.associations": {
+    ".clang-format": "yaml",
+    "_clang-format": "yaml"
+  },
+  "yaml.schemas": {
+    "file:///home/hera/.config/zed/schemas/clang-format.json": [".clang-format", "_clang-format"]
+  },
+  "editor.wordBasedSuggestions": "matchingDocuments",
+  "editor.semanticHighlighting.enabled": true,
+  "editor.stickyScroll.defaultModel": "foldingProviderModel",
+  "[c]": { "editor.defaultFormatter": "ms-vscode.cpptools" },
+  "[cpp]": {
+    "editor.defaultFormatter": "ms-vscode.cpptools"
+  },
+  "C_Cpp.default.cStandard": "c23",
+  "C_Cpp.default.cppStandard": "c++26"
 
   "merge-conflict.autoNavigateNextConflict.enabled": true
 }

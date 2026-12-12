@@ -1,5 +1,39 @@
 {
+  "file_types": { "YAML": [".clang-format", "_clang-format"] },
+  "format_on_save": "on",
+  "languages": {
+    "C": {
+      "formatter": {
+        "external": {
+          "command": "clang-format",
+          "arguments": ["--assume-filename={buffer_path}"],
+        },
+      },
+    },
+    "C++": {
+      "formatter": {
+        "external": {
+          "command": "clang-format",
+          "arguments": ["--assume-filename={buffer_path}"],
+        },
+      },
+    },
+  },
   "lsp": {
+    "clangd": {
+      "binary": {
+        "arguments": ["--background-index", "--clang-tidy", "--header-insertion=never"],
+      },
+    },
+    "yaml-language-server": {
+      "settings": {
+        "yaml": {
+          "schemas": {
+            "file:///home/hera/.config/zed/schemas/clang-format.json": ["**/.clang-format", "**/_clang-format"],
+          },
+        },
+      },
+    },
     "rust-analyzer": {
       "initialization_options": {
         // Rust Analyzer settings
