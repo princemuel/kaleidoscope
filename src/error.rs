@@ -1,100 +1,165 @@
-//! Error types.
-//!
-//! `CodegenError` and `ParseError` are plain leaf error enums: they carry
-//! structured data so callers (and tests, via `assert_matches!`) can match
-//! on specific variants. They implement `std::error::Error` by hand instead
-//! of via `thiserror`, since that derive was the only thing pulling that
-//! crate in and hand-writing `Display` for a dozen variants is a few lines.
-//!
-//! `Error` is the whole-application error type used by `main`. Rather than
-//! a bespoke enum, it's a type alias for `anyhow::Error`: `main` doesn't
-//! need to match on variants, it just needs to propagate `?` from I/O,
-//! codegen, and our LLVM wrapper, and print a message on the way out.
-//! `anyhow::Error` can wrap any `std::error::Error`, so `CodegenError` and
-//! `ParseError` convert into it for free via `?`.
-
+use core::error::Error as StdError;
 use core::fmt;
 
-/// The whole-application error type. See module docs.
-pub type Error = anyhow::Error;
+use crate::token::Token;
 
-#[derive(Debug)]
-pub enum CodegenError {
-    UnknownVariable(String),
-    UnknownFunction(String),
-    InvalidBinaryOp(char),
-    ArgCountMismatch { expected: usize, got: usize },
-    FunctionRedefinition(String),
-    VerificationFailed(String),
-    /// An error surfaced by our LLVM wrapper (`crate::llvm`) — e.g. a
-    /// failure to create a target machine, or an LLVM-side error string
-    /// returned from the C API.
-    Llvm(String),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseError<'a> {
+    UnexpectedToken {
+        expected: Expected,
+        actual: Token<'a>,
+    },
+    UnexpectedEof {
+        expected: Expected,
+    },
+    /// A number literal that doesn't fit in an `f64` (it would round to
+    /// infinity).
+    InvalidNumber(&'a str),
+    /// A `def binary` precedence outside `1..=100`.
+    InvalidPrecedence(&'a str),
+    /// `def unary` takes exactly one parameter and `def binary` exactly two.
+    WrongOperandCount {
+        expected: usize,
+        actual: usize,
+    },
+    NestingTooDeep,
 }
 
-impl fmt::Display for CodegenError {
+impl ParseError<'_> {
+    /// Could more input turn this error into a successful parse? Used by the
+    /// REPL to decide between "show the error" and "keep reading lines".
+    #[must_use]
+    pub const fn is_incomplete(&self) -> bool { matches!(self, Self::UnexpectedEof { .. }) }
+}
+impl fmt::Display for ParseError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownVariable(name) => write!(f, "unknown variable: '{name}'"),
-            Self::UnknownFunction(name) => write!(f, "unknown function referenced: '{name}'"),
-            Self::InvalidBinaryOp(op) => write!(f, "invalid binary operator: '{op}'"),
-            Self::ArgCountMismatch { expected, got } => {
-                write!(f, "argument count mismatch: expected {expected}, got {got}")
+            Self::UnexpectedToken { expected, actual } => {
+                write!(f, "expected {expected}, got {actual}")
             }
-            Self::FunctionRedefinition(name) => write!(f, "function '{name}' cannot be redefined"),
-            Self::VerificationFailed(name) => write!(f, "function verification failed: '{name}'"),
-            Self::Llvm(msg) => write!(f, "{msg}"),
-        }
-    }
-}
-
-impl core::error::Error for CodegenError {}
-
-impl From<crate::llvm::LlvmError> for CodegenError {
-    fn from(err: crate::llvm::LlvmError) -> Self { Self::Llvm(err.to_string()) }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ParseError {
-    UnexpectedEof,
-    ExpectedNumber(String),
-    ExpectedIdent(String),
-    ExpectedLParen(String),
-    ExpectedRParen(String),
-    ExpectedCommaOrRParen(String),
-    ExpectedOperator(String),
-    ExpectedPrototypeName(String),
-    ExpectedExpr(String),
-    InvalidOperator(String),
-    InvalidPrecedence(f64),
-    TrailingTokens(String),
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnexpectedEof => write!(f, "unexpected end of input"),
-            Self::ExpectedNumber(t) => write!(f, "expected number literal, got '{t}'"),
-            Self::ExpectedIdent(t) => write!(f, "expected identifier, got '{t}'"),
-            Self::ExpectedLParen(t) => write!(f, "expected '(' got '{t}'"),
-            Self::ExpectedRParen(t) => write!(f, "expected ')' got '{t}'"),
-            Self::ExpectedCommaOrRParen(t) => {
-                write!(f, "expected ',' or ')' in argument list, got '{t}'")
+            Self::UnexpectedEof { expected } => {
+                write!(f, "expected {expected}, got end of file")
             }
-            Self::ExpectedOperator(t) => {
-                write!(f, "expected operator in custom operator declaration, got '{t}'")
+            Self::InvalidNumber(raw) => write!(f, "number literal out of range: {raw}"),
+            Self::InvalidPrecedence(raw) => {
+                write!(f, "invalid precedence {raw}: must be 1..100")
             }
-            Self::ExpectedPrototypeName(t) => {
-                write!(f, "expected function name in prototype, got '{t}'")
+            Self::WrongOperandCount { expected, actual } => {
+                write!(
+                    f,
+                    "invalid number of operands for operator: expected {expected}, got {actual}"
+                )
             }
-            Self::ExpectedExpr(t) => write!(f, "unknown token {t} when expecting an expression"),
-            Self::InvalidOperator(t) => write!(f, "invalid binary operator: '{t}'"),
-            Self::InvalidPrecedence(p) => write!(f, "invalid operator precedence: {p}"),
-            Self::TrailingTokens(t) => {
-                write!(f, "unexpected tokens after parsed expression, starting at '{t}'")
+            Self::NestingTooDeep => {
+                f.write_str("expression too deeply nested (or too many chained operators)")
             }
         }
     }
 }
+impl StdError for ParseError<'_> {}
 
-impl core::error::Error for ParseError {}
+/// What the parser wanted at the point it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expected {
+    /// A fixed token, by its spelling.
+    Token(&'static str),
+    /// A specific [`Token::Char`], e.g. the `=` in `for i = 1, ...`.
+    Char(char),
+    /// A comma, or this closing delimiter.
+    CommaOr(&'static str),
+    Identifier,
+    Expression,
+    /// The character being defined by `def unary` / `def binary`.
+    Operator,
+}
+
+impl Expected {
+    pub(crate) fn of(token: &Token<'_>) -> Self {
+        match token {
+            Token::Char(ch) => Self::Char(*ch),
+            token => Self::Token(token.lexeme().unwrap_or("?")),
+        }
+    }
+}
+
+impl fmt::Display for Expected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Token(lexeme) => write!(f, "'{lexeme}'"),
+            Self::Char(ch) => write!(f, "'{ch}'"),
+            Self::CommaOr(lexeme) => write!(f, "',' or '{lexeme}'"),
+            Self::Identifier => f.write_str("identifier"),
+            Self::Expression => f.write_str("expr"),
+            Self::Operator => f.write_str("operator"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString as _;
+
+    use super::*;
+
+    #[test]
+    fn expected_display() {
+        assert_eq!(Expected::Token(")").to_string(), "')'");
+        assert_eq!(Expected::Char('=').to_string(), "'='");
+        assert_eq!(Expected::CommaOr(")").to_string(), "',' or ')'");
+        assert_eq!(Expected::Identifier.to_string(), "identifier");
+        assert_eq!(Expected::Expression.to_string(), "expr");
+        assert_eq!(Expected::Operator.to_string(), "operator");
+    }
+
+    #[test]
+    fn expected_of_uses_the_tokens_spelling() {
+        assert_eq!(Expected::of(&Token::Then), Expected::Token("then"));
+        assert_eq!(Expected::of(&Token::LParen), Expected::Token("("));
+        assert_eq!(Expected::of(&Token::Char('=')), Expected::Char('='));
+        assert_eq!(Expected::of(&Token::Ident("x")), Expected::Token("?"));
+    }
+
+    #[test]
+    fn parse_error_display() {
+        let tests = [
+            (
+                ParseError::UnexpectedToken {
+                    expected: Expected::Token("("),
+                    actual: Token::Number("1"),
+                },
+                "expected '(', got 1",
+            ),
+            (
+                ParseError::UnexpectedEof { expected: Expected::Expression },
+                "expected expr, got end of file",
+            ),
+            (ParseError::InvalidNumber("1e999"), "number literal out of range: 1e999"),
+            (ParseError::InvalidPrecedence("101"), "invalid precedence 101: must be 1..100"),
+            (
+                ParseError::WrongOperandCount { expected: 2, actual: 1 },
+                "invalid number of operands for operator: expected 2, got 1",
+            ),
+            (
+                ParseError::NestingTooDeep,
+                "expression too deeply nested (or too many chained operators)",
+            ),
+        ];
+        for (error, want) in tests {
+            assert_eq!(error.to_string(), want);
+        }
+    }
+
+    #[test]
+    fn only_running_out_of_input_is_incomplete() {
+        let eof = ParseError::UnexpectedEof { expected: Expected::Identifier };
+        let bad =
+            ParseError::UnexpectedToken { expected: Expected::Expression, actual: Token::Comma };
+
+        assert!(eof.is_incomplete());
+        assert!(!bad.is_incomplete());
+        assert!(!ParseError::InvalidNumber("9").is_incomplete());
+        assert!(!ParseError::InvalidPrecedence("0").is_incomplete());
+        assert!(!ParseError::WrongOperandCount { expected: 1, actual: 0 }.is_incomplete());
+        assert!(!ParseError::NestingTooDeep.is_incomplete());
+    }
+}
