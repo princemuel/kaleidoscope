@@ -82,6 +82,8 @@ class KaleidoscopeJIT {
         return std::make_unique<KaleidoscopeJIT>(std::move(ES), std::move(JTMB), std::move(*DL));
     }
 
+    const Triple& getTargetTriple() const { return ES->getTargetTriple(); }
+
     const DataLayout& getDataLayout() const { return DL; }
 
     JITDylib& getMainJITDylib() { return MainJD; }
