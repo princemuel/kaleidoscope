@@ -71,7 +71,8 @@
     "editor.defaultFormatter": "ms-vscode.cpptools"
   },
   "C_Cpp.default.cStandard": "c23",
-  "C_Cpp.default.cppStandard": "c++26"
-
-  "merge-conflict.autoNavigateNextConflict.enabled": true
+  "C_Cpp.default.cppStandard": "c++26",
+  "C_Cpp.default.compileCommands": "${workspaceFolder}/build/compile_commands.json",
+  "merge-conflict.autoNavigateNextConflict.enabled": true,
+  "cmake.sourceDirectory": "/home/hera/dev/repos/kaleidoscope/reference/cpp"
 }
