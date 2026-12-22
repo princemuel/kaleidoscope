@@ -8,15 +8,15 @@ repository = "https://github.com/princemuel/rhesus"
 license    = "MIT OR Apache-2.0"
 publish    = false
 
-[dependencies]
-inkwell = { version = "0.11.0", features = ["llvm23-1"] }
-
 [features]
 default = []
 # # codegen = ["inkwell"]
 # # jit = ["codegen", "libc"]
 # # debuginfo = ["codegen"]
 # # full = ["codegen", "jit", "debuginfo"]
+
+[dependencies]
+inkwell = { version = "0.11.0", features = ["llvm23-1"] }
 
 [lints.cargo]
 
@@ -123,7 +123,6 @@ rc_mutex                          = "warn"
 renamed_function_params           = "warn"
 rest_pat_in_fully_bound_structs   = "warn"
 same_name_method                  = "warn"
-std_instead_of_alloc              = "warn"
 std_instead_of_core               = "warn"
 string_add                        = "warn"
 string_lit_chars_any              = "warn"
