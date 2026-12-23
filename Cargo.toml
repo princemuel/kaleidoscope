@@ -87,7 +87,6 @@ volatile_composites               = "warn"
 
 # Restriction (cherry-picked; never enable the whole group)
 alloc_instead_of_core             = "warn"
-allow_attributes                  = "warn"
 as_pointer_underscore             = "warn"
 as_underscore                     = "warn"
 cfg_not_test                      = "warn"

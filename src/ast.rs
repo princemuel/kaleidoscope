@@ -19,6 +19,9 @@ pub const MAX_PRECEDENCE: u8 = 100;
 // ...and get this one if `def binary` doesn't say.
 pub const DEFAULT_BINARY_PRECEDENCE: u8 = 30;
 
+/// How deep the syntax tree may get.
+pub const MAX_SYNTAX_TREE_NESTING: usize = 256;
+
 /// A parsed source file: every top-level `def`, `extern` and expression, in
 /// order.
 #[derive(Clone, Debug, Default, PartialEq)]
