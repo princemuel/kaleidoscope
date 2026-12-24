@@ -1,6 +1,6 @@
 use core::fmt;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Token<'a> {
     /// A character that can start no token: non-ASCII, an ASCII control
     /// character, or a `.` that isn't part of a number.
@@ -72,7 +72,6 @@ mod tests {
     use alloc::string::ToString as _;
 
     use super::*;
-
     #[test]
     fn delimiters_and_keywords_display_as_their_spelling() {
         #[rustfmt::skip]

@@ -1,7 +1,8 @@
 extern putchard(char);
 
-def printstar(n)
+def print_star(n)
   for i = 1, i < n, 1.0 in
     putchard(42);  # ASCII 42 = '*'
 
-printstar(10);
+# print 100 '*' characters
+print_star(100);

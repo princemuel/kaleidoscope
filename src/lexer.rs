@@ -119,17 +119,17 @@ const fn is_operator_char(ch: char) -> bool {
 
 #[must_use]
 pub const fn lookup_ident(ident: &str) -> Token<'_> {
-    match ident {
-        "def" => Token::Def,
-        "extern" => Token::Extern,
-        "if" => Token::If,
-        "then" => Token::Then,
-        "else" => Token::Else,
-        "for" => Token::For,
-        "in" => Token::In,
-        "binary" => Token::Binary,
-        "unary" => Token::Unary,
-        "var" => Token::Var,
+    match ident.as_bytes() {
+        b"def" => Token::Def,
+        b"extern" => Token::Extern,
+        b"if" => Token::If,
+        b"then" => Token::Then,
+        b"else" => Token::Else,
+        b"for" => Token::For,
+        b"in" => Token::In,
+        b"binary" => Token::Binary,
+        b"unary" => Token::Unary,
+        b"var" => Token::Var,
         _ => Token::Ident(ident),
     }
 }
@@ -222,8 +222,8 @@ mod tests {
 
     #[test]
     fn operators_are_always_single_characters() {
-        // There is no `==`, `!=` or `<=`: those are two operators in a row,
-        // which a program can define the meaning of.
+        // There is no `==`, `!=` or `<=`. however a program can define their
+        // meaning.
         assert_eq!(lex("=="), [Char('='), Char('=')]);
         assert_eq!(lex("!="), [Char('!'), Char('=')]);
         assert_eq!(lex("<="), [Char('<'), Char('=')]);
