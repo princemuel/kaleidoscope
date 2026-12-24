@@ -71,6 +71,10 @@ impl<'a> Parser<'a> {
         Self::with_precedences(lexer, BinopPrecedence::default())
     }
 
+    /// Consumes the parser and returns its accumulated operator precedences.
+    #[must_use]
+    pub fn into_precedences(self) -> BinopPrecedence { self.precedences }
+
     /// A parser that starts out knowing `precedences`: how a REPL carries the
     /// operators defined by earlier input into the next line.
     #[must_use]
