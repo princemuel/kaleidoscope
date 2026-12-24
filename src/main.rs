@@ -1,18 +1,18 @@
-use std::io;
-use std::io::Write as _;
+use std::io::{self, BufRead as _, Write as _};
 
 use klang::ast::ANON_EXPR;
 use klang::lexer::Lexer;
 use klang::parser::{BinopPrecedence, Parser};
 
 fn main() -> io::Result<()> {
-    let stdin = io::stdin();
-    let mut stderr = io::stderr();
+    let mut stdin = io::stdin().lock();
+    let mut stderr = io::stderr().lock();
     let mut precendences = BinopPrecedence::default();
     let mut line = String::new();
 
     loop {
         write!(stderr, "ready> ")?;
+        stderr.flush()?;
 
         line.clear();
 
@@ -28,6 +28,7 @@ fn main() -> io::Result<()> {
                 writeln!(stderr, "Error: {err}")?;
                 continue;
             }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
 
