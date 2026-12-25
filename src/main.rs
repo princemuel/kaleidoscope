@@ -13,7 +13,6 @@ fn main() -> io::Result<()> {
     loop {
         write!(stderr, "ready> ")?;
         stderr.flush()?;
-
         line.clear();
 
         match stdin.read_line(&mut line) {

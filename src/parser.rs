@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::iter::Peekable;
+use core::mem::DropGuard;
 
 use crate::ast::{
     ANON_EXPR,
@@ -21,15 +22,6 @@ use crate::ast::{
 use crate::error::{Expected, ParseError};
 use crate::lexer::Lexer;
 use crate::token::Token;
-
-/// Is `source` a valid *prefix* of a program, i.e. would more input help? Every
-/// error must be "ran out of input" for this to hold.
-#[must_use]
-pub fn is_incomplete(source: &str) -> bool {
-    Parser::new(Lexer::new(source))
-        .parse_program()
-        .is_err_and(|errors| errors.iter().all(ParseError::is_incomplete))
-}
 
 /// `BinopPrecedence` - This holds the precedence for each binary operator that
 /// is defined.
@@ -87,87 +79,151 @@ impl<'a> Parser<'a> {
     #[must_use]
     pub const fn precedences(&self) -> &BinopPrecedence { &self.precedences }
 
-    /// Parse everything, collecting every error instead of stopping at the
-    /// first.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `Vec<ParseError>` containing every syntax error encountered
-    /// if any top-level item fails to parse.
-    pub fn parse_program(&mut self) -> Result<Program<'a>, Vec<ParseError<'a>>> {
-        let mut items = Vec::new();
-        let mut errors = Vec::new();
+    /// The operator character coming up and its precedence, if it is a binary
+    /// operator.
+    fn get_tok_precedence(&mut self) -> Option<(char, u8)> {
+        let Some(&Token::Char(op)) = self.tokens.peek() else {
+            return None;
+        };
+        Some((op, self.precedences.get(op)?))
+    }
 
-        while let Some(item) = self.next_item() {
-            match item {
-                Ok(item) => items.push(item),
-                Err(error) => errors.push(error),
+    /// Parses a numeric literal expression (`numberexpr ::= number`).
+    fn parse_number_expr(source: &'a str) -> Result<Expr<'a>, ParseError<'a>> {
+        source
+            .parse::<f64>()
+            .ok()
+            .filter(|&value| value.is_finite())
+            .map(Expr::Number)
+            .ok_or(ParseError::InvalidNumber(source))
+    }
+
+    /// parenexpr ::= '(' expression ')'
+    fn parse_paren_expr(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
+        let inner = self.parse_expression(LOWEST_PRECEDENCE)?;
+        self.expect(Token::RParen, Expected::RParen)?;
+        Ok(inner)
+    }
+
+    /// identifierexpr ::= id | id '(' (expression (',' expression)*)? ')'
+    fn parse_identifier_expr(&mut self, name: &'a str) -> Result<Expr<'a>, ParseError<'a>> {
+        if !self.eat(&Token::LParen) {
+            return Ok(Expr::Variable(name));
+        }
+
+        Ok(Expr::Call { callee: name, args: self.parse_call_args()? })
+    }
+
+    /// ifexpr ::= 'if' expression 'then' expression 'else' expression
+    fn parse_if_expr(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
+        let condition = self.parse_boxed_expression()?;
+        self.expect(Token::Then, Expected::Then)?;
+
+        let consequence = self.parse_boxed_expression()?;
+        self.expect(Token::Else, Expected::Else)?;
+
+        let alternative = self.parse_boxed_expression()?;
+        Ok(Expr::If { condition, consequence, alternative })
+    }
+
+    /// forexpr ::= 'for' id '=' expression ',' expression (',' expression)?
+    /// 'in' expression
+    fn parse_for_expr(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
+        let var = self.expect_ident(Expected::ForIdentifier)?;
+        self.expect(Token::Char('='), Expected::ForEquals)?;
+
+        let start = self.parse_boxed_expression()?;
+        self.expect(Token::Comma, Expected::ForStartComma)?;
+
+        let end = self.parse_boxed_expression()?;
+        let step = self.eat(&Token::Comma).then(|| self.parse_boxed_expression()).transpose()?;
+
+        self.expect(Token::In, Expected::ForIn)?;
+        let body = self.parse_boxed_expression()?;
+
+        Ok(Expr::For { var, start, end, step, body })
+    }
+
+    /// varexpr ::= 'var' id ('=' expression)? (',' id ('=' expression)?)* 'in'
+    /// expression
+    fn parse_var_expr(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
+        let mut vars = Vec::new();
+        let mut expected = Expected::VarIdentifier;
+
+        loop {
+            let name = self.expect_ident(expected)?;
+            expected = Expected::VarIdentifierList;
+
+            let init = if self.eat(&Token::Char('=')) {
+                self.parse_expression(LOWEST_PRECEDENCE)?
+            } else {
+                // Default initializer when omitted.
+                Expr::Number(0.0)
+            };
+            vars.push((name, init));
+
+            if !self.eat(&Token::Comma) {
+                break;
             }
         }
 
-        if errors.is_empty() { Ok(Program(items)) } else { Err(errors) }
+        self.expect(Token::In, Expected::VarIn)?;
+
+        Ok(Expr::Var { vars, body: self.parse_boxed_expression()? })
     }
 
-    /// Parse the next top-level item, or `None` once the input is used up.
-    ///
-    /// This is the tutorial's REPL loop: hand each item to codegen before
-    /// parsing the next. Since a `def binary` changes how the *following* input
-    /// parses, that is how a driver sees operators the moment they're defined.
-    ///
-    /// After an error the bad item is skipped, so calling this again carries
-    /// on with what follows it.
-    pub fn next_item(&mut self) -> Option<Result<Function<'a>, ParseError<'a>>> {
-        // `;` only separates top-level items, so any number of them is fine.
-        while self.eat(&Token::Semicolon) {}
-        let _ = self.tokens.peek()?;
-
-        let start = self.tokens.clone();
-        let item = self.parse_item();
-
-        if item.is_err() {
-            self.tokens = start;
-            self.skip_item();
-        }
-        Some(item)
-    }
-
-    /// toplevel ::= definition | external | expression
-    fn parse_item(&mut self) -> Result<Function<'a>, ParseError<'a>> {
-        match self.tokens.peek() {
-            Some(Token::Def) => self.parse_definition(),
-            Some(Token::Extern) => self.parse_extern(),
-            _ => self.parse_top_level_expr(),
+    /// primary
+    ///   ::= identifierexpr | numberexpr | parenexpr | ifexpr | forexpr |
+    /// varexpr
+    fn parse_primary(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
+        match self.next(Expected::Expression)? {
+            Token::Number(value) => Self::parse_number_expr(value),
+            Token::Ident(name) => self.parse_identifier_expr(name),
+            Token::LParen => self.parse_paren_expr(),
+            Token::If => self.parse_if_expr(),
+            Token::For => self.parse_for_expr(),
+            Token::Var => self.parse_var_expr(),
+            actual => Err(ParseError::UnexpectedToken { expected: Expected::Expression, actual }),
         }
     }
 
-    /// definition ::= 'def' prototype expression
-    fn parse_definition(&mut self) -> Result<Function<'a>, ParseError<'a>> {
-        self.advance(); // `def`
-        let proto = self.parse_prototype()?;
-        let body = self.parse_expr(LOWEST_PRECEDENCE)?;
+    /// unary ::= primary | operator unary
+    fn parse_unary(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
+        let Some(&Token::Char(op)) = self.tokens.peek() else {
+            return self.parse_primary();
+        };
+        self.advance();
+        self.deepen()?;
 
-        // Only now does the operator exist: not in its own body, and not at all
-        // if the definition turned out to be malformed.
-        if let Some(Operator::Binary { op, precedence }) = proto.operator {
-            let _ = self.precedences.insert(op, precedence);
+        let operand = Box::new(self.parse_unary()?);
+        Ok(Expr::Unary { op, operand })
+    }
+
+    /// binoprhs ::= (binop unary)*
+    fn parse_bin_op_rhs(
+        &mut self,
+        min_prec: u8,
+        mut lhs: Expr<'a>,
+    ) -> Result<Expr<'a>, ParseError<'a>> {
+        while let Some((op, prec)) = self.get_tok_precedence()
+            && prec > min_prec
+        {
+            self.advance(); // the operator
+            self.deepen()?; // `lhs` is about to become a child of a new node
+
+            let rhs = Box::new(self.parse_expression(prec)?);
+            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs };
         }
-        Ok(Function { proto, body: Some(body) })
+        Ok(lhs)
     }
 
-    /// external ::= 'extern' prototype
-    fn parse_extern(&mut self) -> Result<Function<'a>, ParseError<'a>> {
-        self.advance(); // `extern`
-        Ok(Function { proto: self.parse_prototype()?, body: None })
-    }
-
-    /// toplevelexpr ::= expression
-    ///
-    /// We make an anonymous proto so the expression can be compiled and run
-    /// like any other function.
-    fn parse_top_level_expr(&mut self) -> Result<Function<'a>, ParseError<'a>> {
-        let body = self.parse_expr(LOWEST_PRECEDENCE)?;
-        let proto = Prototype::new(ANON_EXPR, Vec::new());
-        Ok(Function { proto, body: Some(body) })
+    /// expression ::= unary binoprhs
+    fn parse_expression(&mut self, min_prec: u8) -> Result<Expr<'a>, ParseError<'a>> {
+        self.with_saved_depth(|parser| {
+            parser.deepen()?;
+            let lhs = parser.parse_unary()?;
+            parser.parse_bin_op_rhs(min_prec, lhs)
+        })
     }
 
     /// prototype
@@ -212,222 +268,84 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_prototype_params(&mut self) -> Result<Vec<&'a str>, ParseError<'a>> {
-        self.expect(Token::LParen, Expected::PrototypeLParen)?;
+    /// definition ::= 'def' prototype expression
+    fn parse_definition(&mut self) -> Result<Function<'a>, ParseError<'a>> {
+        self.advance(); // `def`
+        let proto = self.parse_prototype()?;
+        let body = self.parse_expression(LOWEST_PRECEDENCE)?;
 
-        let mut args = Vec::new();
-        while let Some(&Token::Ident(arg)) = self.tokens.peek() {
-            self.advance();
-            args.push(arg);
+        // Only now does the operator exist: not in its own body, and not at all
+        // if the definition turned out to be malformed.
+        if let Some(Operator::Binary { op, precedence }) = proto.operator {
+            let _ = self.precedences.insert(op, precedence);
         }
-
-        self.expect(Token::RParen, Expected::PrototypeRParen)?;
-        Ok(args)
+        Ok(Function { proto, body: Some(body) })
     }
 
-    /// A precedence is a number literal in `1..=100`. It is truncated to a
-    /// whole number: `5.9` is `5`.
+    /// toplevelexpr ::= expression
+    fn parse_top_level_expr(&mut self) -> Result<Function<'a>, ParseError<'a>> {
+        let body = self.parse_expression(LOWEST_PRECEDENCE)?;
+        let proto = Prototype::new(ANON_EXPR, Vec::new());
+        Ok(Function { proto, body: Some(body) })
+    }
+
+    /// external ::= 'extern' prototype
+    fn parse_extern(&mut self) -> Result<Function<'a>, ParseError<'a>> {
+        self.advance(); // `extern`
+        Ok(Function { proto: self.parse_prototype()?, body: None })
+    }
+
+    /// toplevel ::= definition | external | expression
+    fn parse_item(&mut self) -> Result<Function<'a>, ParseError<'a>> {
+        match self.tokens.peek() {
+            Some(Token::Def) => self.parse_definition(),
+            Some(Token::Extern) => self.parse_extern(),
+            _ => self.parse_top_level_expr(),
+        }
+    }
+
+    /// Parse the next top-level item, or `None` once the input is used up.
     ///
-    /// The optional precedence in `def binary| 5 (a b)`.
-    fn parse_precedence(&mut self) -> Result<u8, ParseError<'a>> {
-        let Some(&Token::Number(raw)) = self.tokens.peek() else {
-            return Ok(DEFAULT_BINARY_PRECEDENCE);
-        };
+    /// After an error the bad item is skipped, so calling this again carries
+    /// on with what follows it.
+    pub fn next_item(&mut self) -> Option<Result<Function<'a>, ParseError<'a>>> {
+        // `;` only separates top-level items, so any number of them is fine.
+        while self.eat(&Token::Semicolon) {}
+        let _ = self.tokens.peek()?;
 
-        self.advance();
+        let start = self.tokens.clone();
+        let item = self.parse_item();
 
-        raw.parse()
-            .ok()
-            .filter(|value| (f64::from(MIN_PRECEDENCE)..=f64::from(MAX_PRECEDENCE)).contains(value))
-            .and_then(|_| raw.split('.').next()?.parse().ok())
-            .ok_or(ParseError::InvalidPrecedence)
-    }
-
-    /// expression ::= unary binoprhs
-    fn parse_expr(&mut self, min_prec: u8) -> Result<Expr<'a>, ParseError<'a>> {
-        let depth = self.depth;
-        let result = self.parse_expr_inner(min_prec);
-        self.depth = depth;
-        result
-    }
-
-    /// expression ::= unary (binop unary)*
-    fn parse_expr_inner(&mut self, min_prec: u8) -> Result<Expr<'a>, ParseError<'a>> {
-        self.deepen()?;
-        let lhs = self.parse_unary()?;
-        self.parse_binop_rhs(min_prec, lhs)
-    }
-
-    /// unary ::= primary | operator unary
-    fn parse_unary(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
-        let Some(&Token::Char(op)) = self.tokens.peek() else {
-            return self.parse_primary_expr();
-        };
-        self.advance();
-        self.deepen()?;
-
-        let operand = Box::new(self.parse_unary()?);
-        Ok(Expr::Unary { op, operand })
-    }
-
-    /// binoprhs ::= (binop unary)*
-    fn parse_binop_rhs(
-        &mut self,
-        min_prec: u8,
-        mut lhs: Expr<'a>,
-    ) -> Result<Expr<'a>, ParseError<'a>> {
-        while let Some((op, prec)) = self.peek_binary_op()
-            && prec > min_prec
-        {
-            self.advance(); // the operator
-            self.deepen()?; // `lhs` is about to become a child of a new node
-
-            let rhs = Box::new(self.parse_expr(prec)?);
-            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs };
+        if item.is_err() {
+            self.tokens = start;
+            self.skip_item();
         }
-        Ok(lhs)
+        Some(item)
     }
 
-    /// primary
-    ///   ::= identifierexpr | numberexpr | parenexpr | ifexpr | forexpr |
-    /// varexpr
-    fn parse_primary_expr(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
-        match self.next(Expected::Expression)? {
-            Token::Number(value) => Self::parse_number_expr(value),
-            Token::Ident(name) => self.parse_identifier_expr(name),
-            Token::LParen => self.parse_paren_expr(),
-            Token::If => self.parse_if_expr(),
-            Token::For => self.parse_for_expr(),
-            Token::Var => self.parse_var_expr(),
-            actual => Err(ParseError::UnexpectedToken { expected: Expected::Expression, actual }),
-        }
-    }
+    /// Parse everything, collecting every error instead of stopping at the
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Vec<ParseError>` containing every syntax error encountered
+    /// if any top-level item fails to parse.
+    pub fn parse_program(&mut self) -> Result<Program<'a>, Vec<ParseError<'a>>> {
+        let mut items = Vec::new();
+        let mut errors = Vec::new();
 
-    /// parenexpr ::= '(' expression ')'
-    fn parse_paren_expr(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
-        let inner = self.parse_expr(LOWEST_PRECEDENCE)?;
-        self.expect(Token::RParen, Expected::RParen)?;
-        Ok(inner)
-    }
-
-    /// Parses a numeric literal expression (`numberexpr ::= number`).
-    fn parse_number_expr(source: &'a str) -> Result<Expr<'a>, ParseError<'a>> {
-        source
-            .parse::<f64>()
-            .ok()
-            .filter(|&value| value.is_finite())
-            .map(Expr::Number)
-            .ok_or(ParseError::InvalidNumber(source))
-    }
-
-    /// identifierexpr ::= id | id '(' (expression (',' expression)*)? ')'
-    fn parse_identifier_expr(&mut self, name: &'a str) -> Result<Expr<'a>, ParseError<'a>> {
-        if !self.eat(&Token::LParen) {
-            return Ok(Expr::Variable(name));
-        }
-
-        Ok(Expr::Call { callee: name, args: self.parse_call_args()? })
-    }
-
-    /// (expression (',' expression)*)? ')', with the opening `(` already
-    /// consumed.
-    fn parse_call_args(&mut self) -> Result<Vec<Expr<'a>>, ParseError<'a>> {
-        let mut args = Vec::new();
-        if self.eat(&Token::RParen) {
-            return Ok(args);
-        }
-
-        loop {
-            args.push(self.parse_expr(LOWEST_PRECEDENCE)?);
-
-            if !self.eat(&Token::Comma) {
-                break;
+        while let Some(item) = self.next_item() {
+            match item {
+                Ok(item) => items.push(item),
+                Err(error) => errors.push(error),
             }
         }
 
-        self.expect(Token::RParen, Expected::CallArgSeparatorOrRParen)?;
-        Ok(args)
+        if errors.is_empty() { Ok(Program(items)) } else { Err(errors) }
     }
+}
 
-    /// ifexpr ::= 'if' expression 'then' expression 'else' expression
-    fn parse_if_expr(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
-        let condition = self.parse_expr_boxed()?;
-        self.expect(Token::Then, Expected::Then)?;
-
-        let consequence = self.parse_expr_boxed()?;
-        self.expect(Token::Else, Expected::Else)?;
-
-        let alternative = self.parse_expr_boxed()?;
-        Ok(Expr::If { condition, consequence, alternative })
-    }
-
-    /// forexpr ::= 'for' id '=' expression ',' expression (',' expression)?
-    /// 'in' expression
-    fn parse_for_expr(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
-        let var = self.expect_ident(Expected::ForIdentifier)?;
-        self.expect(Token::Char('='), Expected::ForEquals)?;
-
-        let start = self.parse_expr_boxed()?;
-        self.expect(Token::Comma, Expected::ForStartComma)?;
-
-        let end = self.parse_expr_boxed()?;
-        let step = self.eat(&Token::Comma).then(|| self.parse_expr_boxed()).transpose()?;
-
-        self.expect(Token::In, Expected::ForIn)?;
-        let body = self.parse_expr_boxed()?;
-
-        Ok(Expr::For { var, start, end, step, body })
-    }
-
-    /// varexpr ::= 'var' id ('=' expression)? (',' id ('=' expression)?)* 'in'
-    /// expression
-    fn parse_var_expr(&mut self) -> Result<Expr<'a>, ParseError<'a>> {
-        let mut vars = Vec::new();
-        let mut expected = Expected::VarIdentifier;
-
-        loop {
-            let name = self.expect_ident(expected)?;
-            expected = Expected::VarIdentifierList;
-
-            let init = if self.eat(&Token::Char('=')) {
-                self.parse_expr(LOWEST_PRECEDENCE)?
-            } else {
-                // Default initializer when omitted.
-                Expr::Number(0.0)
-            };
-            vars.push((name, init));
-
-            if !self.eat(&Token::Comma) {
-                break;
-            }
-        }
-
-        self.expect(Token::In, Expected::VarIn)?;
-
-        Ok(Expr::Var { vars, body: self.parse_expr_boxed()? })
-    }
-
-    fn parse_expr_boxed(&mut self) -> Result<Box<Expr<'a>>, ParseError<'a>> {
-        self.parse_expr(LOWEST_PRECEDENCE).map(Box::new)
-    }
-
-    /// The operator character coming up and its precedence, if it is a binary
-    /// operator.
-    fn peek_binary_op(&mut self) -> Option<(char, u8)> {
-        let Some(&Token::Char(op)) = self.tokens.peek() else {
-            return None;
-        };
-        Some((op, self.precedences.get(op)?))
-    }
-
-    const fn deepen(&mut self) -> Result<(), ParseError<'a>> {
-        if self.depth >= MAX_SYNTAX_TREE_NESTING {
-            return Err(ParseError::NestingTooDeep);
-        }
-        self.depth += 1;
-        Ok(())
-    }
-
+impl<'a> Parser<'a> {
     fn advance(&mut self) { let _ = self.tokens.next(); }
 
     /// Consume the next token if it equals expected.
@@ -459,6 +377,77 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Run `parse`, then put the nesting depth back to what it was, whether it
+    /// succeeded or failed.
+    fn with_saved_depth<T>(&mut self, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let depth = self.depth;
+        let mut guard = DropGuard::new(self, move |parser| parser.depth = depth);
+        parse(&mut guard)
+    }
+
+    const fn deepen(&mut self) -> Result<(), ParseError<'a>> {
+        if self.depth >= MAX_SYNTAX_TREE_NESTING {
+            return Err(ParseError::NestingTooDeep);
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// (expression (',' expression)*)? ')', with the opening `(` already
+    /// consumed.
+    fn parse_call_args(&mut self) -> Result<Vec<Expr<'a>>, ParseError<'a>> {
+        let mut args = Vec::new();
+        if self.eat(&Token::RParen) {
+            return Ok(args);
+        }
+
+        loop {
+            args.push(self.parse_expression(LOWEST_PRECEDENCE)?);
+
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+
+        self.expect(Token::RParen, Expected::CallArgSeparatorOrRParen)?;
+        Ok(args)
+    }
+
+    fn parse_boxed_expression(&mut self) -> Result<Box<Expr<'a>>, ParseError<'a>> {
+        self.parse_expression(LOWEST_PRECEDENCE).map(Box::new)
+    }
+
+    fn parse_prototype_params(&mut self) -> Result<Vec<&'a str>, ParseError<'a>> {
+        self.expect(Token::LParen, Expected::PrototypeLParen)?;
+
+        let mut args = Vec::new();
+        while let Some(&Token::Ident(arg)) = self.tokens.peek() {
+            self.advance();
+            args.push(arg);
+        }
+
+        self.expect(Token::RParen, Expected::PrototypeRParen)?;
+        Ok(args)
+    }
+
+    /// A precedence is a number literal in `1..=100`. It is truncated to a
+    /// whole number: `5.9` is `5`.
+    ///
+    /// The optional precedence in `def binary| 5 (a b)`.
+    fn parse_precedence(&mut self) -> Result<u8, ParseError<'a>> {
+        let Some(&Token::Number(raw)) = self.tokens.peek() else {
+            return Ok(DEFAULT_BINARY_PRECEDENCE);
+        };
+
+        self.advance();
+
+        raw.parse()
+            .ok()
+            .filter(|value| (f64::from(MIN_PRECEDENCE)..=f64::from(MAX_PRECEDENCE)).contains(value))
+            .and_then(|_| raw.split('.').next()?.parse().ok())
+            .ok_or(ParseError::InvalidPrecedence)
+    }
+
     /// Error recovery: drop the bad item, up to and including its own ;, or
     /// up to (not including) the next def/extern, since those can only ever
     /// start a new item and items don't need a ; between them.
@@ -475,6 +464,15 @@ impl<'a> Parser<'a> {
             }
         }
     }
+}
+
+/// Is `source` a valid *prefix* of a program, i.e. would more input help? Every
+/// error must be "ran out of input" for this to hold.
+#[must_use]
+pub fn is_incomplete(source: &str) -> bool {
+    Parser::new(Lexer::new(source))
+        .parse_program()
+        .is_err_and(|errors| errors.iter().all(ParseError::is_incomplete))
 }
 
 #[cfg(test)]
