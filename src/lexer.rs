@@ -4,15 +4,15 @@ use crate::token::Token;
 
 #[derive(Clone, Debug)]
 pub struct Lexer<'a> {
-    rest: &'a str,
+    source: &'a str,
 }
 
 impl<'a> Lexer<'a> {
     #[must_use]
-    pub const fn new(input: &'a str) -> Self { Self { rest: input } }
+    pub const fn new(input: &'a str) -> Self { Self { source: input } }
 
-    /// gettok - Return the next token from the input.
-    pub fn gettok(&mut self) -> Token<'a> {
+    /// `lex_next` a.k.a `gettok` - Return the next token from input.
+    pub fn lex_next(&mut self) -> Token<'a> {
         // Skip any whitespace and comments.
         self.skip_trivia();
 
@@ -26,7 +26,7 @@ impl<'a> Lexer<'a> {
         }
         // number: [0-9]+(\.[0-9]*)? | \.[0-9]+
         if self.at_number() {
-            return Token::Number(self.read_number());
+            return Token::Number(self.lex_number());
         }
 
         self.advance();
@@ -42,39 +42,36 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Next char, without consuming it.
-    fn peek(&self) -> Option<char> { self.rest.chars().next() }
-
-    /// Consume the next char, if any.
-    fn advance(&mut self) {
-        let mut chars = self.rest.chars();
-        let _ = chars.next();
-        self.rest = chars.as_str();
-    }
-
     /// Skip whitespace and comments
     fn skip_trivia(&mut self) {
         loop {
-            self.rest =
-                self.rest.trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch == '\x0B');
-            let Some(comment) = self.rest.strip_prefix('#') else { return };
-            self.rest = comment.split_once('\n').map_or("", |(_, tail)| tail);
+            self.source =
+                self.source.trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch == '\x0B');
+            let Some(comment) = self.source.strip_prefix('#') else { return };
+            self.source = comment.split_once('\n').map_or("", |(_, tail)| tail);
         }
     }
 
-    /// Split off the longest prefix whose chars all satisfy `predicate`.
-    fn consume_while(&mut self, predicate: impl Fn(char) -> bool) -> &'a str {
-        let rest = self.rest;
-        let end = rest.find(|ch: char| !predicate(ch)).unwrap_or(rest.len());
-        let (head, tail) = rest.split_at(end);
-        self.rest = tail;
-        head
-    }
+    /// Split off a number: digits, then an optional `.` and more digits. At
+    /// most one `.`, so `1.2.3` lexes as `1.2` followed by `.3`.
+    fn lex_number(&mut self) -> &'a str {
+        let rest = self.source;
+        let int_len = leading_ascii_digits_len(rest);
+        let (_, after_int) = rest.split_at(int_len);
+        let frac_len =
+            after_int.strip_prefix('.').map_or(0, |frac| 1 + leading_ascii_digits_len(frac));
 
+        let (number, tail) = rest.split_at(int_len + frac_len);
+        self.source = tail;
+        number
+    }
+}
+
+impl<'a> Lexer<'a> {
     /// Does a number start here? A digit does, and so does a `.` that is
     /// followed by one (`.5`); a lone `.` is not a number.
     fn at_number(&self) -> bool {
-        let mut chars = self.rest.chars();
+        let mut chars = self.source.chars();
         if let Some(ch) = chars.next() {
             ch.is_ascii_digit() || (ch == '.' && chars.next().is_some_and(|c| c.is_ascii_digit()))
         } else {
@@ -82,17 +79,23 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Split off a number: digits, then an optional `.` and more digits. At
-    /// most one `.`, so `1.2.3` lexes as `1.2` followed by `.3`.
-    fn read_number(&mut self) -> &'a str {
-        let rest = self.rest;
-        let int_len = ascii_digits(rest);
-        let (_, after_int) = rest.split_at(int_len);
-        let frac_len = after_int.strip_prefix('.').map_or(0, |frac| 1 + ascii_digits(frac));
+    /// Next char, without consuming it.
+    fn peek(&self) -> Option<char> { self.source.chars().next() }
 
-        let (number, tail) = rest.split_at(int_len + frac_len);
-        self.rest = tail;
-        number
+    /// Consume the next char, if any.
+    fn advance(&mut self) {
+        let mut chars = self.source.chars();
+        let _ = chars.next();
+        self.source = chars.as_str();
+    }
+
+    /// Split off the longest prefix whose chars all satisfy `predicate`.
+    fn consume_while(&mut self, predicate: impl Fn(char) -> bool) -> &'a str {
+        let rest = self.source;
+        let end = rest.find(|ch: char| !predicate(ch)).unwrap_or(rest.len());
+        let (head, tail) = rest.split_at(end);
+        self.source = tail;
+        head
     }
 }
 
@@ -100,7 +103,7 @@ impl<'a> Iterator for Lexer<'a> {
     type Item = Token<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let token = self.gettok();
+        let token = self.lex_next();
         if token == Token::Eof { None } else { Some(token) }
     }
 }
@@ -108,11 +111,8 @@ impl<'a> Iterator for Lexer<'a> {
 impl FusedIterator for Lexer<'_> {}
 
 /// Length in bytes of the run of ASCII digits at the start of `s`.
-fn ascii_digits(s: &str) -> usize { s.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(s.len()) }
+fn leading_ascii_digits_len(s: &str) -> usize { s.bytes().take_while(u8::is_ascii_digit).count() }
 
-/// Can this character be an operator? Any ASCII punctuation can, except the
-/// structural `(` `)` `,` `;`, `#` (which starts a comment), and `.` (which
-/// is part of a number, and nothing else).
 const fn is_operator_char(ch: char) -> bool {
     ch.is_ascii_punctuation() && !matches!(ch, '(' | ')' | ',' | ';' | '#' | '.')
 }
@@ -148,49 +148,49 @@ mod tests {
     #[test]
     fn scenario_empty_source_yields_eof() {
         let mut lexer = Lexer::new("");
-        assert_eq!(Eof, lexer.gettok());
-        assert_eq!(Eof, lexer.gettok(), "Eof is sticky");
+        assert_eq!(Eof, lexer.lex_next());
+        assert_eq!(Eof, lexer.lex_next(), "Eof is sticky");
     }
 
     #[test]
     fn scenario_only_whitespace_yields_eof() {
         let mut lexer = Lexer::new("   \t\n\r\n   ");
-        assert_eq!(Eof, lexer.gettok());
+        assert_eq!(Eof, lexer.lex_next());
     }
 
     #[test]
     fn scenario_only_comment_yields_eof() {
         let mut lexer = Lexer::new("# this is a comment");
-        assert_eq!(Eof, lexer.gettok());
+        assert_eq!(Eof, lexer.lex_next());
     }
 
     #[test]
     fn scenario_comment_is_skipped_before_token() {
         let mut lexer = Lexer::new("# comment\ndef");
-        assert_eq!(Def, lexer.gettok());
-        assert_eq!(Eof, lexer.gettok());
+        assert_eq!(Def, lexer.lex_next());
+        assert_eq!(Eof, lexer.lex_next());
     }
 
     #[test]
     fn scenario_comment_is_skipped_after_token() {
         let mut lexer = Lexer::new("def # comment");
-        assert_eq!(Def, lexer.gettok());
-        assert_eq!(Eof, lexer.gettok());
+        assert_eq!(Def, lexer.lex_next());
+        assert_eq!(Eof, lexer.lex_next());
     }
 
     #[test]
     fn scenario_comment_does_not_swallow_the_next_line() {
         let mut lexer = Lexer::new("# line one\ndef foo");
-        assert_eq!(Def, lexer.gettok());
-        assert_eq!(Ident("foo"), lexer.gettok());
-        assert_eq!(Eof, lexer.gettok());
+        assert_eq!(Def, lexer.lex_next());
+        assert_eq!(Ident("foo"), lexer.lex_next());
+        assert_eq!(Eof, lexer.lex_next());
     }
 
     #[test]
     fn scenario_comments_are_all_skipped() {
         let mut lexer = Lexer::new("# one\n# two\n# three\nextern");
-        assert_eq!(Extern, lexer.gettok());
-        assert_eq!(Eof, lexer.gettok());
+        assert_eq!(Extern, lexer.lex_next());
+        assert_eq!(Eof, lexer.lex_next());
     }
 
     #[test]
@@ -351,8 +351,8 @@ mod tests {
         ];
         for (input, want) in tests {
             let mut lexer = Lexer::new(input);
-            assert_eq!(lexer.gettok(), Number(want), "input: {input}");
-            assert_eq!(lexer.gettok(), Eof, "input: {input}");
+            assert_eq!(lexer.lex_next(), Number(want), "input: {input}");
+            assert_eq!(lexer.lex_next(), Eof, "input: {input}");
         }
     }
 
