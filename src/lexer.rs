@@ -11,7 +11,7 @@ impl<'a> Lexer<'a> {
     #[must_use]
     pub const fn new(input: &'a str) -> Self { Self { source: input } }
 
-    /// `lex_next` a.k.a `gettok` - Returns the next token from the input.
+    /// `lex_next` a.k.a `gettok` - Return the next token from input.
     pub fn lex_next(&mut self) -> Token<'a> {
         // Skip any whitespace and comments.
         self.skip_trivia();

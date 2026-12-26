@@ -74,12 +74,12 @@ impl<'a> Parser<'a> {
         Self { tokens: lexer.peekable(), depth: 0, precedences }
     }
 
-    /// The operators known so far, including any defined by input already
+    /// The ops known so far, including any defined by input already
     /// parsed.
     #[must_use]
     pub const fn precedences(&self) -> &BinopPrecedence { &self.precedences }
 
-    /// The operator character coming up and its precedence, if it is a binary
+    /// The op char coming up and its precedence, if it is a binary
     /// operator.
     fn get_tok_precedence(&mut self) -> Option<(char, u8)> {
         let Some(&Token::Char(op)) = self.tokens.peek() else {
@@ -202,27 +202,27 @@ impl<'a> Parser<'a> {
     /// binoprhs ::= (binop unary)*
     fn parse_bin_op_rhs(
         &mut self,
-        min_prec: u8,
+        expr_prec: u8,
         mut lhs: Expr<'a>,
     ) -> Result<Expr<'a>, ParseError<'a>> {
-        while let Some((op, prec)) = self.get_tok_precedence()
-            && prec > min_prec
+        while let Some((bin_op, tok_prec)) = self.get_tok_precedence()
+            && tok_prec > expr_prec
         {
             self.advance(); // the operator
             self.deepen()?; // `lhs` is about to become a child of a new node
 
-            let rhs = Box::new(self.parse_expression(prec)?);
-            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs };
+            let rhs = Box::new(self.parse_expression(tok_prec)?);
+            lhs = Expr::Binary { op: bin_op, lhs: Box::new(lhs), rhs };
         }
         Ok(lhs)
     }
 
     /// expression ::= unary binoprhs
-    fn parse_expression(&mut self, min_prec: u8) -> Result<Expr<'a>, ParseError<'a>> {
+    fn parse_expression(&mut self, expr_prec: u8) -> Result<Expr<'a>, ParseError<'a>> {
         self.with_saved_depth(|parser| {
             parser.deepen()?;
             let lhs = parser.parse_unary()?;
-            parser.parse_bin_op_rhs(min_prec, lhs)
+            parser.parse_bin_op_rhs(expr_prec, lhs)
         })
     }
 
