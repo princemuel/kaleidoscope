@@ -21,11 +21,18 @@ add_executable(kaleidoscope kaleidoscope.cpp)
 llvm_map_components_to_libnames(llvm_libs
   Core
   ExecutionEngine
+  InstCombine
   Object
   OrcJIT
+  Passes          # PassBuilder, StandardInstrumentations
+  ScalarOpts      # GVN, Reassociate, SimplifyCFG
   Support
   TargetParser
+  TransformUtils
   native
 )
 
 target_link_libraries(kaleidoscope PRIVATE ${llvm_libs})
+
+# Let JIT'd code find functions defined in the program (putchard, printd)
+set_target_properties(kaleidoscope PROPERTIES ENABLE_EXPORTS ON)
